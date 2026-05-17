@@ -1645,7 +1645,8 @@ def api_multas_todas():
     rows = [dict(r) for r in query(
         f"SELECT * FROM multas_registro ORDER BY id DESC LIMIT {per} OFFSET {page*per}"
     )]
-    total = (query("SELECT COUNT(*) as n FROM multas_registro", one=True) or {}).get("n", 0)
+    r_n = query("SELECT COUNT(*) FROM multas_registro", one=True)
+    total = r_n[0] if r_n else 0
     return jsonify({"rows": rows, "total": total, "page": page, "per": per})
 
 # ── API: exportar multas como JSON descargable ──
@@ -2140,9 +2141,12 @@ def api_pacientes():
     # Añadir contadores
     for row in rows:
         nhc = row["nhc"]
-        row["num_citas"]       = (query("SELECT COUNT(*) as n FROM citas WHERE nhc=?", (nhc,), one=True) or {}).get("n",0)
-        row["num_medicamentos"]= (query("SELECT COUNT(*) as n FROM medicamentos_paciente WHERE nhc=? AND estado='Activo'", (nhc,), one=True) or {}).get("n",0)
-        row["num_visitas"]     = (query("SELECT COUNT(*) as n FROM historiales WHERE nhc=?", (nhc,), one=True) or {}).get("n",0)
+        r_cit = query("SELECT COUNT(*) FROM citas WHERE nhc=?", (nhc,), one=True)
+        r_med = query("SELECT COUNT(*) FROM medicamentos_paciente WHERE nhc=? AND estado='Activo'", (nhc,), one=True)
+        r_vis = query("SELECT COUNT(*) FROM historiales WHERE nhc=?", (nhc,), one=True)
+        row["num_citas"]        = r_cit[0] if r_cit else 0
+        row["num_medicamentos"] = r_med[0] if r_med else 0
+        row["num_visitas"]      = r_vis[0] if r_vis else 0
     return jsonify({"rows": rows, "total": total, "page": page, "per": per})
 
 @app.route("/api/hospital/paciente/<nhc>")
@@ -2353,3 +2357,4 @@ def api_hospital_stats():
             WHERE c.estado IN ('Pendiente','Confirmada') AND c.fecha_hora >= datetime('now')
             ORDER BY c.fecha_hora ASC LIMIT 10""")],
     })
+
