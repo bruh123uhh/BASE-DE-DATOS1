@@ -137,6 +137,7 @@ tr:hover td{background:rgba(255,255,255,.02)}
     <a href="#" onclick="switchTab('graficas');return false">Stats</a>
     <a href="/buscador" style="color:var(--orange)">🔍 Buscador</a>
     <a href="/policia" style="color:var(--red);font-weight:700;background:#3d1a1a;border:1px solid #6b2020;border-radius:6px;padding:4px 10px">🚔 Policía</a>
+    <a href="/hospital" style="color:#0097a7;font-weight:700;background:#0a1a1c;border:1px solid #004d57;border-radius:6px;padding:4px 10px">🏥 Hospital</a>
   </nav>
   <div class="ml-auto" style="display:flex;gap:8px;align-items:center">
     <span class="badge-red" id="bcCount">⚠ ...</span>
@@ -257,6 +258,31 @@ tr:hover td{background:rgba(255,255,255,.02)}
       </div>
       <div class="cta" style="background:#6b2020;color:#fff;border-color:var(--red);animation:pulse 2s infinite">
         🚨 ACCEDER AL MÓDULO
+      </div>
+    </a>
+
+    <!-- ── HOSPITAL ── -->
+    <a href="/hospital" class="modcard"
+      onmouseover="this.style.borderColor='#0097a7'"
+      onmouseout="this.style.borderColor='var(--border)'">
+      <div class="bar" style="background:linear-gradient(90deg,#0097a7,#1e8449)"></div>
+      <div class="icon">🏥</div>
+      <div class="title" style="color:#0097a7">SISTEMA HOSPITALARIO</div>
+      <div class="desc">
+        Gestión completa de <strong style="color:var(--text)">pacientes</strong>,
+        <strong style="color:var(--text)">historiales clínicos</strong>,
+        <strong style="color:var(--text)">medicación</strong> y
+        <strong style="color:var(--text)">citas</strong>.<br>
+        Buscar por DNI · Constantes vitales · Pruebas diagnósticas · Agenda médica.
+      </div>
+      <div class="tags">
+        <span class="tag" style="background:#e0f7fa;color:#0097a7">PACIENTES</span>
+        <span class="tag" style="background:#e0f7fa;color:#0097a7">HISTORIAL</span>
+        <span class="tag" style="background:#e0f7fa;color:#0097a7">MEDICACIÓN</span>
+        <span class="tag" style="background:#e0f7fa;color:#0097a7">CITAS</span>
+      </div>
+      <div class="cta" style="background:#004d57;color:#00e5ff;border-color:#0097a7">
+        🏥 IR AL HOSPITAL
       </div>
     </a>
 
