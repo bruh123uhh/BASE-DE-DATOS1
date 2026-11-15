@@ -8,7 +8,7 @@
   Admin:    http://localhost:5000/admin  (usuario: admin / pass: admin123)
 """
 
-import sqlite3, random, string, json, os, hashlib, shutil, traceback
+import sqlite3, random, string, json, os, hashlib, shutil, traceback, re
 from datetime import date, datetime, timedelta
 from flask import Flask, render_template, jsonify, request, session, redirect, url_for, g
 
@@ -205,6 +205,64 @@ def gen_dni(numero):
 def gen_matricula(num, l1, l2, l3):
     return f"{num:04d} {l1}{l2}{l3}"
 
+# Matrícula ordinaria española: 0000 BBB -> 9999 ZZZ.
+# Última serie oficial publicada por DGT disponible a 15/11/2026: NVC (datos 13/11/2026).
+LETRAS_MATRICULA = "BCDFGHJKLMNPRSTVWXYZ"
+ULTIMA_SERIE_OFICIAL = "NVC"
+FECHA_ULTIMA_SERIE = "2026-11-13"
+
+def letras_a_indice(letras):
+    n = 0
+    for ch in letras:
+        n = n * len(LETRAS_MATRICULA) + LETRAS_MATRICULA.index(ch)
+    return n
+
+def indice_a_letras(n):
+    base = len(LETRAS_MATRICULA)
+    out = ""
+    for _ in range(3):
+        out = LETRAS_MATRICULA[n % base] + out
+        n //= base
+    return out
+
+def matricula_a_indice(matricula):
+    s = str(matricula).upper().replace(" ", "")
+    if not re.fullmatch(r"[0-9]{4}[BCDFGHJKLMNPRSTVWXYZ]{3}", s):
+        raise ValueError("Formato de matrícula no válido")
+    return letras_a_indice(s[4:]) * 10000 + int(s[:4])
+
+def indice_a_matricula(indice):
+    letras, numero = divmod(int(indice), 10000)
+    return f"{numero:04d} {indice_a_letras(letras)}"
+
+def siguiente_matricula(db=None):
+    db = db or get_db()
+    row = db.execute("SELECT valor FROM sistema_config WHERE clave='ultimo_indice_matricula'").fetchone()
+    actual = int(row[0]) if row else matricula_a_indice('9999 NVC')
+    siguiente = actual + 1
+    db.execute("INSERT INTO sistema_config(clave,valor) VALUES('ultimo_indice_matricula',?) ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor", (str(siguiente),))
+    return indice_a_matricula(siguiente)
+
+# Umbrales anuales aproximados de la serie nacional; 2026 llega al último dato DGT NVC.
+RANGOS_MATRICULA_ANUAL = {
+  2000:('BBB','BDR'), 2001:('BDR','BRT'), 2002:('BRT','CDC'), 2003:('CDC','CRC'),
+  2004:('CRC','DFF'), 2005:('DFF','DVB'), 2006:('DVB','FKC'), 2007:('FKC','FYY'),
+  2008:('FYY','GKH'), 2009:('GKH','GSR'), 2010:('GSR','HBG'), 2011:('HBG','HHT'),
+  2012:('HHT','HNK'), 2013:('HNK','HVF'), 2014:('HVF','JBY'), 2015:('JBY','JKZ'),
+  2016:('JKZ','JVZ'), 2017:('JVZ','KGN'), 2018:('KGN','KSS'), 2019:('KSS','LDR'),
+  2020:('LDR','LMC'), 2021:('LMC','LVV'), 2022:('LVV','MDD'), 2023:('MDD','MMN'),
+  2024:('MMN','MXP'), 2025:('MXP','NJS'), 2026:('NJT','NVC')
+}
+
+def estimar_anio_matricula(matricula):
+    idx = matricula_a_indice(matricula)
+    for year, (start, end) in RANGOS_MATRICULA_ANUAL.items():
+        lo = letras_a_indice(start) * 10000
+        hi = letras_a_indice(end) * 10000 + 9999
+        if lo <= idx <= hi:
+            return year
+    return 2000 if idx < letras_a_indice('BDR')*10000 else 2026
+
 def get_marca_by_tipo(tipo):
     m = {"Turismo": MARCAS_TURISMO, "Furgoneta": MARCAS_FURG,
          "Motocicleta": MARCAS_MOTO, "Camión": MARCAS_CAMION,
@@ -343,6 +401,30 @@ def init_db():
         fecha      TEXT DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS sistema_config (
+        clave TEXT PRIMARY KEY,
+        valor TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS atestados (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        numero_expediente TEXT NOT NULL UNIQUE,
+        dni TEXT,
+        matricula TEXT,
+        nombre_implicado TEXT,
+        fecha_hora TEXT NOT NULL,
+        lugar TEXT,
+        tipo_hecho TEXT DEFAULT 'Actuación policial',
+        descripcion TEXT,
+        agente_num TEXT,
+        agente_nombre TEXT,
+        multas_relacionadas TEXT,
+        estado TEXT DEFAULT 'Abierto',
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_atestado_dni ON atestados(dni);
+    CREATE INDEX IF NOT EXISTS idx_atestado_mat ON atestados(matricula);
+
     CREATE INDEX IF NOT EXISTS idx_mat_dni    ON matriculas(dni);
     CREATE INDEX IF NOT EXISTS idx_mat_estado ON matriculas(estado);
     CREATE INDEX IF NOT EXISTS idx_cit_prov   ON ciudadanos(provincia_residencia);
@@ -424,43 +506,40 @@ def generar_datos(db):
     # Obtener DNIs insertados
     dnis = [r[0] for r in db.execute("SELECT dni FROM ciudadanos").fetchall()]
 
-    # Generar matrículas: rango completo 0001 BBB → 9999 NZZ
-    # Para educación: generamos 800 matrículas únicas con números y letras del rango real
-    LETS = list(LETS_MAT)  # 20 letras
-    # Rango real: 0000 AAA → 9999 ZZZ (solo letras válidas)
-    # Generamos distribuidas
-    mats_usadas = set()
+    # Generación de ejemplo cronológica: las letras de cada matrícula corresponden al año.
     matriculas = []
     seguros = ["Mapfre","Axa","Allianz","Generali","Zurich","Mutua Madrileña","Santalucía","Liberty"]
+    indices_usados = set()
 
     for i in range(800):
-        tries = 0
-        while tries < 100:
-            num = ri(1, 9999)
-            l1 = random.choice(LETS)
-            l2 = random.choice(LETS)
-            l3 = random.choice(LETS)
-            mat = gen_matricula(num, l1, l2, l3)
-            if mat not in mats_usadas:
-                mats_usadas.add(mat)
-                break
-            tries += 1
-
+        año = ri(2000, 2026)
+        inicio, fin = RANGOS_MATRICULA_ANUAL[año]
+        lo = letras_a_indice(inicio) * 10000
+        hi = letras_a_indice(fin) * 10000 + 9999
+        if año == 2026: hi = letras_a_indice(ULTIMA_SERIE_OFICIAL) * 10000 + 9999
+        while True:
+            idx = random.randint(lo, hi)
+            if idx not in indices_usados:
+                indices_usados.add(idx); break
+        mat = indice_a_matricula(idx)
         tipo = random.choice(["Turismo","Turismo","Turismo","Turismo","Furgoneta",
                                "Motocicleta","Camión","Autobús","Remolque"])
         marca = get_marca_by_tipo(tipo)
         modelo = get_modelo(marca)
-        año = ri(1997, 2026)
+        año_fab = ri(1997, año)
         comb = random.choice(COMBUSTIBLES)
         cv = gen_cv(tipo)
         co2 = 0 if comb == "Eléctrico" else max(0, round(cv * 1.2 + ri(-20, 40)))
-        fmat = rnd_date(max(año, 1997), min(año + 2, 2026))
+        fecha_inicio = date(año,9,18) if año == 2000 else date(año,1,1)
+        fecha_fin = date(2026,11,13) if año == 2026 else date(año,12,31)
+        fraccion = (idx-lo)/max(1,hi-lo)
+        fmat = fecha_inicio + timedelta(days=int((fecha_fin-fecha_inicio).days*fraccion))
         fitv = fmat.replace(year=fmat.year + ri(2, 4))
         seg_hasta = rnd_date(2024, 2027)
         dni_prop = random.choice(dnis)
         poliza = f"POL-{ri(1000000,9999999)}"
         matriculas.append((
-            mat, dni_prop, tipo, marca, modelo, año, str(fmat),
+            mat, dni_prop, tipo, marca, modelo, año_fab, str(fmat),
             random.choice(ESTADOS_MAT), comb, cv, co2, gen_bastidor(),
             str(fitv), random.choice(COLORES), random.choice(USOS),
             ri(0, 350000),
@@ -799,9 +878,7 @@ def admin_ciudadano_eliminar(dni):
 @admin_required
 def admin_matricula_nueva():
     d = request.json or request.form
-    num = int(d.get("mat_num",1))
-    l1,l2,l3 = d.get("l1","B"),d.get("l2","B"),d.get("l3","B")
-    mat = gen_matricula(num, l1, l2, l3)
+    mat = siguiente_matricula(get_db())
     lid = execute("""INSERT INTO matriculas
         (matricula,dni,tipo_vehiculo,marca,modelo,año_fab,fecha_mat,estado,combustible,
          cv,co2_grkg,bastidor,fecha_itv,color,uso,km,num_puertas,num_plazas,tara_kg,
@@ -907,13 +984,13 @@ def api_dni(dni):
 # ── ADMIN: Generar matrícula ──
 @app.route("/api/calcular_matricula")
 def api_calcular_matricula():
-    num = int(request.args.get("num",1))
-    l1 = request.args.get("l1","B")
-    l2 = request.args.get("l2","B")
-    l3 = request.args.get("l3","B")
-    mat = gen_matricula(num, l1, l2, l3)
+    db = get_db()
+    row = db.execute("SELECT valor FROM sistema_config WHERE clave='ultimo_indice_matricula'").fetchone()
+    idx = int(row[0]) if row else matricula_a_indice('9999 NVC')
+    mat = indice_a_matricula(idx + 1)
     exists = query("SELECT id FROM matriculas WHERE matricula=?", (mat,), one=True)
-    return jsonify({"matricula": mat, "existe": bool(exists)})
+    return jsonify({"matricula":mat,"existe":bool(exists),"ultima_serie_oficial":ULTIMA_SERIE_OFICIAL,
+                    "fecha_dato_oficial":FECHA_ULTIMA_SERIE,"nota":"La DGT publica la serie, no siempre el número exacto."})
 
 @app.route("/api/calcular_dni")
 def api_calcular_dni():
@@ -992,67 +1069,61 @@ def _ficha_dni_universal(num: int) -> dict:
     }
 
 def _ficha_matricula_universal(mat_str: str) -> dict:
-    """Devuelve ficha para cualquier matrícula NNNN LLL.
-    Si existe en BD la devuelve; si no, la genera al vuelo."""
+    """Devuelve la ficha persistente. Una matrícula siempre conserva el mismo titular ficticio."""
+    mat_str = str(mat_str).upper().replace(" ", "")
+    if not re.fullmatch(r"\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}", mat_str):
+        raise ValueError("Formato de matrícula española no válido")
+    mat_str = mat_str[:4] + " " + mat_str[4:]
     row = query("""SELECT m.*, c.nombre, c.apellido1, c.apellido2, c.sexo, c.fecha_nac,
-                          c.provincia_residencia, c.direccion, c.telefono, c.email,
-                          c.alerta_policial, c.profesion, c.puntos_carnet
-                   FROM matriculas m LEFT JOIN ciudadanos c ON m.dni=c.dni
-                   WHERE m.matricula=?""", (mat_str,), one=True)
+                        c.provincia_residencia, c.direccion, c.telefono, c.email,
+                        c.alerta_policial, c.profesion, c.puntos_carnet, c.antecedentes_penales
+                 FROM matriculas m LEFT JOIN ciudadanos c ON m.dni=c.dni
+                 WHERE m.matricula=?""", (mat_str,), one=True)
     if row:
-        r = dict(row); r["en_bd"] = True; return r
-    # Generar al vuelo con semilla reproducible
+        r = dict(row); r["en_bd"] = True
+        r["multas_historial"] = [dict(x) for x in query("SELECT * FROM multas_registro WHERE matricula=? ORDER BY id DESC LIMIT 50", (mat_str,))]
+        r["atestados_historial"] = [dict(x) for x in query("SELECT * FROM atestados WHERE matricula=? ORDER BY id DESC LIMIT 50", (mat_str,))]
+        return r
+
+    # Crear una ficha ficticia en la BD (no efímera): consultas futuras devolverán el mismo titular.
     seed = sum(ord(c)*(i+1) for i,c in enumerate(mat_str.replace(" ","")))
-    rng  = random.Random(seed)
-    tipo = rng.choice(["Turismo","Turismo","Turismo","Furgoneta","Motocicleta","Camión"])
-    marca = get_marca_by_tipo(tipo)
-    modelo = get_modelo(marca)
-    año  = rng.randint(1997, 2026)
-    comb = rng.choice(COMBUSTIBLES)
-    cv   = gen_cv(tipo)
-    co2  = 0 if comb=="Eléctrico" else max(0, round(cv*1.2 + rng.randint(-20,40)))
-    fmat = date(max(año,1997), rng.randint(1,12), rng.randint(1,28))
-    fitv = date(min(fmat.year+rng.randint(2,4), 2030), fmat.month, fmat.day)
-    # propietario ficticio
+    rng = random.Random(seed)
+    dni_num = (seed * 7919) % 99999999 + 1
+    dni = gen_dni(dni_num)
+    while query("SELECT id FROM ciudadanos WHERE dni=?", (dni,), one=True):
+        dni_num = (dni_num % 99999999) + 1
+        dni = gen_dni(dni_num)
     sexo = rng.choice(["Hombre","Mujer"])
-    nom  = rng.choice(NOMBRES_H if sexo=="Hombre" else NOMBRES_M)
-    ap1  = rng.choice(APELLIDOS)
-    prov = rng.choice(PROVINCIAS)
-    dni_f= gen_dni(rng.randint(1,99999999))
-    seguros=["Mapfre","Axa","Allianz","Generali","Zurich","Mutua Madrileña"]
-    return {
-        "en_bd": False,
-        "matricula": mat_str, "dni": dni_f,
-        "nombre": nom, "apellido1": ap1, "apellido2": rng.choice(APELLIDOS),
-        "provincia_residencia": prov,
-        "telefono": f"+34 {rng.randint(600,799)} {rng.randint(100,999)} {rng.randint(100,999)}",
-        "email": f"{nom.lower()}{rng.randint(1,99)}@{rng.choice(DOMINIOS)}",
-        "tipo_vehiculo": tipo, "marca": marca, "modelo": modelo,
-        "año_fab": año, "fecha_mat": str(fmat), "estado": rng.choice(ESTADOS_MAT),
-        "combustible": comb, "cv": cv, "co2_grkg": co2,
-        "bastidor": gen_bastidor(),
-        "fecha_itv": str(fitv), "color": rng.choice(COLORES),
-        "uso": rng.choice(USOS), "km": rng.randint(0,350000),
-        "num_puertas": rng.randint(3,5) if tipo=="Turismo" else None,
-        "num_plazas": rng.randint(2,5), "tara_kg": rng.randint(800,3500),
-        "masa_max_kg": rng.randint(1200,4500),
-        "seguro_compañia": rng.choice(seguros),
-        "seguro_poliza": f"POL-{rng.randint(1000000,9999999)}",
-        "seguro_hasta": str(date(rng.randint(2024,2027), rng.randint(1,12), rng.randint(1,28))),
-        "num_infracciones": rng.randint(0,5), "importe_multas": rng.randint(0,4)*rng.randint(50,400),
-        "alerta_policial": "Sin alertas",
-        "profesion": rng.choice(PROFESIONES), "puntos_carnet": rng.randint(0,15),
-        "notas_admin": None,
-    }
+    nombre = rng.choice(NOMBRES_H if sexo == "Hombre" else NOMBRES_M)
+    ap1, ap2 = rng.choice(APELLIDOS), rng.choice(APELLIDOS)
+    provincia = rng.choice(PROVINCIAS)
+    year = estimar_anio_matricula(mat_str)
+    fecha = date(year, rng.randint(1,12), rng.randint(1,28))
+    tipo = rng.choice(["Turismo","Turismo","Turismo","Furgoneta","Motocicleta","Camión"])
+    marca = get_marca_by_tipo(tipo); modelo = get_modelo(marca)
+    comb = rng.choice(COMBUSTIBLES); cv = gen_cv(tipo)
+    bastidor = gen_bastidor()
+    db = get_db()
+    db.execute("""INSERT INTO ciudadanos
+        (dni,nombre,apellido1,apellido2,sexo,fecha_nac,provincia_residencia,municipio,direccion,
+         telefono,email,licencia_conducir,tipo_licencia,puntos_carnet,antecedentes_penales,alerta_policial)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (dni,nombre,ap1,ap2,sexo,str(date(rng.randint(1960,2002),rng.randint(1,12),rng.randint(1,28))),
+         provincia,provincia,"Calle " + str(rng.randint(1,150)),f"+34 {rng.randint(600,799)} {rng.randint(100,999)} {rng.randint(100,999)}",
+         f"{nombre.lower()}{rng.randint(10,99)}@correo.es","Sí",rng.choice(["B","B+E","A","C"]),15,"No","Sin alertas"))
+    db.execute("""INSERT INTO matriculas
+        (matricula,dni,tipo_vehiculo,marca,modelo,año_fab,fecha_mat,estado,combustible,cv,co2_grkg,
+         bastidor,fecha_itv,color,uso,km,num_puertas,num_plazas,tara_kg,masa_max_kg,seguro_compañia,
+         seguro_poliza,seguro_hasta,num_infracciones,importe_multas)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (mat_str,dni,tipo,marca,modelo,min(year,rng.randint(max(1997,year-8),year)),str(fecha),"Activa",comb,cv,
+         0 if comb=="Eléctrico" else max(0,round(cv*1.2)),bastidor,str(date(min(year+4,2030),fecha.month,fecha.day)),
+         rng.choice(COLORES),rng.choice(USOS),rng.randint(0,250000),5 if tipo=="Turismo" else None,
+         5 if tipo=="Turismo" else 2, rng.randint(800,3500),rng.randint(1200,4500),"Mapfre",
+         f"POL-{rng.randint(1000000,9999999)}",str(date(2027,fecha.month,fecha.day)),0,0))
+    db.commit()
+    return _ficha_matricula_universal(mat_str)
 
-# ── API UNIVERSAL: resolver DNI ──
-@app.route("/api/resolver/dni/<int:num>")
-def api_resolver_dni(num):
-    if num < 1 or num > 99_999_999:
-        return jsonify({"error": "Número fuera de rango (1-99999999)"}), 400
-    return jsonify(_ficha_dni_universal(num))
-
-# ── API UNIVERSAL: resolver matrícula por texto ──
 @app.route("/api/resolver/matricula/<path:mat>")
 def api_resolver_matricula(mat):
     mat = mat.upper().strip()
@@ -1209,7 +1280,17 @@ def ensure_multas_table():
     añade las columnas que falten una a una (SQLite no admite ADD COLUMN múltiple)."""
     db = sqlite3.connect(DB_PATH)
 
-    # 1) Crear tabla básica si no existe (esquema mínimo compatible con versiones viejas)
+    # Tablas auxiliares compatibles con bases de datos ya existentes.
+    db.execute("CREATE TABLE IF NOT EXISTS sistema_config (clave TEXT PRIMARY KEY, valor TEXT NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS atestados (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, numero_expediente TEXT NOT NULL UNIQUE,
+        dni TEXT, matricula TEXT, nombre_implicado TEXT, fecha_hora TEXT NOT NULL,
+        lugar TEXT, tipo_hecho TEXT DEFAULT 'Actuación policial', descripcion TEXT,
+        agente_num TEXT, agente_nombre TEXT, multas_relacionadas TEXT,
+        estado TEXT DEFAULT 'Abierto', created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now')))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_atestado_dni ON atestados(dni)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_atestado_mat ON atestados(matricula)")
     db.execute("""
         CREATE TABLE IF NOT EXISTS multas_registro (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1289,6 +1370,62 @@ def ensure_multas_table():
 # ──────────────────────────────────────────────
 #  API: verificación policial rápida
 # ──────────────────────────────────────────────
+@app.route("/api/policia/atestado/nuevo", methods=["POST"])
+def api_atestado_nuevo():
+    d = request.get_json(silent=True) or {}
+    q = str(d.get("q", "")).strip().upper().replace(" ", "")
+    if not q:
+        return jsonify({"ok":False,"error":"Indica DNI o matrícula"}), 400
+    dni = str(d.get("dni", "")).strip().upper()
+    matricula = str(d.get("matricula", "")).strip().upper().replace(" ", "")
+    if len(q)==7 and q[:4].isdigit():
+        matricula = q[:4] + " " + q[4:]
+        try: ficha = _ficha_matricula_universal(matricula)
+        except ValueError as e: return jsonify({"ok":False,"error":str(e)}), 400
+        dni = ficha.get("dni") or dni
+    elif len(q)==9 and q[:8].isdigit():
+        dni = q
+        cit = query("SELECT dni,nombre,apellido1,apellido2 FROM ciudadanos WHERE dni=?", (dni,), one=True)
+        if not cit: return jsonify({"ok":False,"error":"DNI no registrado en la base de datos"}), 404
+    else:
+        return jsonify({"ok":False,"error":"Formato no válido"}), 400
+    cit = query("SELECT nombre,apellido1,apellido2 FROM ciudadanos WHERE dni=?", (dni,), one=True) if dni else None
+    nombre = (f"{cit['nombre']} {cit['apellido1']} {cit['apellido2'] or ''}".strip() if cit else "No identificado")
+    db = get_db()
+    numero = f"ATE-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000,9999)}"
+    while db.execute("SELECT 1 FROM atestados WHERE numero_expediente=?", (numero,)).fetchone():
+        numero = f"ATE-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000,9999)}"
+    multas = [dict(x) for x in query("SELECT id,expediente,codigo_infraccion,descripcion,importe,estado FROM multas_registro WHERE (dni=? OR matricula=?) ORDER BY id DESC", (dni,matricula.replace(' ','') if matricula else ''))]
+    # La columna matrícula almacena el formato con espacio.
+    if matricula:
+        multas = [dict(x) for x in query("SELECT id,expediente,codigo_infraccion,descripcion,importe,estado FROM multas_registro WHERE matricula=? ORDER BY id DESC", (matricula,))]
+    cur = db.execute("""INSERT INTO atestados
+        (numero_expediente,dni,matricula,nombre_implicado,fecha_hora,lugar,tipo_hecho,descripcion,
+         agente_num,agente_nombre,multas_relacionadas,estado)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (numero,dni,matricula,nombre,d.get("fecha_hora",datetime.now().strftime('%Y-%m-%d %H:%M')),
+         d.get("lugar",""),d.get("tipo_hecho","Actuación policial"),d.get("descripcion",""),
+         d.get("agente_num",""),d.get("agente_nombre",""),json.dumps([x['id'] for x in multas]),"Abierto"))
+    db.commit()
+    audit("CREAR","atestados",numero,f"Atestado asociado a {matricula or dni}")
+    return jsonify({"ok":True,"id":cur.lastrowid,"numero_expediente":numero,"dni":dni,
+                    "matricula":matricula,"multas":multas})
+
+@app.route("/api/policia/atestados")
+def api_atestados_lista():
+    q = request.args.get("q","").strip()
+    sql = "SELECT * FROM atestados WHERE 1=1"; params=[]
+    if q:
+        sql += " AND (numero_expediente LIKE ? OR dni LIKE ? OR matricula LIKE ? OR nombre_implicado LIKE ?)"
+        params += [f"%{q}%"]*4
+    rows = [dict(r) for r in query(sql+" ORDER BY id DESC LIMIT 200",params)]
+    return jsonify({"rows":rows,"total":len(rows)})
+
+@app.route("/api/policia/atestado/<int:aid>")
+def api_atestado_detalle(aid):
+    r = query("SELECT * FROM atestados WHERE id=?",(aid,),one=True)
+    return (jsonify(dict(r)),200) if r else (jsonify({"error":"Atestado no encontrado"}),404)
+
 @app.route("/api/policia/verificar")
 def api_policia_verificar():
     q = request.args.get("q","").strip().upper().replace(" ","")
@@ -1317,6 +1454,8 @@ def api_policia_verificar():
         # Multas reales del DNI
         resultado["multas_historial"] = [dict(m) for m in query(
             "SELECT * FROM multas_registro WHERE dni=? ORDER BY id DESC LIMIT 20", (q,))]
+        resultado["atestados_historial"] = [dict(a) for a in query(
+            "SELECT * FROM atestados WHERE dni=? ORDER BY id DESC LIMIT 20", (q,))]
         # Matrículas con multas pendientes
         mats = query("SELECT matricula,importe_multas,num_infracciones FROM matriculas WHERE dni=?", (q,))
         resultado["multas_pendientes"] = [dict(m) for m in mats if (m["importe_multas"] or 0)>0]
@@ -1331,6 +1470,8 @@ def api_policia_verificar():
             "SELECT * FROM alertas_policiales WHERE dni=? AND activa=1", (dni_prop,))]
         resultado["multas_historial"] = [dict(m) for m in query(
             "SELECT * FROM multas_registro WHERE matricula=? ORDER BY id DESC LIMIT 20", (q_mat,))]
+        resultado["atestados_historial"] = [dict(a) for a in query(
+            "SELECT * FROM atestados WHERE matricula=? ORDER BY id DESC LIMIT 20", (q_mat,))]
         resultado["multas_pendientes_importe"] = ficha.get("importe_multas", 0)
         resultado["num_infracciones"] = ficha.get("num_infracciones", 0)
         prop = query("SELECT * FROM ciudadanos WHERE dni=?", (dni_prop,), one=True)
@@ -1396,8 +1537,13 @@ def api_nueva_multa():
             ts  = datetime.now().strftime("%Y%m%d%H%M%S")
             exp = f"MUL-{ts}-{idx:02d}-{abs(hash(mat_str+dni_str+codigo))%9999:04d}"
 
-            # Si la matrícula está en BD: actualizar contadores
+            # Si la matrícula aún no existe, crearla una sola vez con un titular ficticio persistente.
             if mat_str:
+                try:
+                    _ficha_matricula_universal(mat_str)
+                except ValueError as e:
+                    errores.append({"idx":idx,"error":str(e)})
+                    continue
                 mat_row = query("SELECT id,dni,importe_multas,num_infracciones FROM matriculas WHERE matricula=?",
                                 (mat_str,), one=True)
                 if mat_row:

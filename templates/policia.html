@@ -271,7 +271,7 @@ tr:hover td{background:rgba(74,158,255,.03)}
                placeholder="12345678Z · 1234BBB"
                oninput="this.value=this.value.toUpperCase()"
                onkeydown="if(event.key==='Enter')verificar()">
-        <div style="font-size:10px;color:var(--text3);margin-top:6px">Pulsa ENTER · DNI 00000001A→99999999Z · Matrícula 0001BBB→9999NZZ</div>
+        <div style="font-size:10px;color:var(--text3);margin-top:6px">Pulsa ENTER · DNI 00000001A→99999999Z · Matrícula 0000BBB→9999NVC (dato DGT 13/11/2026)</div>
         <br>
         <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
           <button class="btn g" onclick="verificar()">▶ VERIFICAR</button>
@@ -1446,9 +1446,14 @@ async function genAtestado(){
     const nombre=`${ciu.nombre||''} ${ciu.apellido1||''} ${ciu.apellido2||''}`.trim()||'No identificado';
     // Multas del sujeto
     const multas=r.multas_historial||[];
+    const atestados=r.atestados_historial||[];
     const alertas=r.alertas||[];
     const ahora=new Date().toLocaleString('es-ES');
-    const numAt=`AT-${Date.now().toString().slice(-8)}`;
+    const guardado=await fetch('/api/policia/atestado/nuevo',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({q,dni,matricula:mat.matricula||'',fecha_hora:new Date().toISOString().slice(0,16).replace('T',' '),
+        lugar:'',tipo_hecho:'Actuación policial',descripcion:'Atestado generado desde la ficha policial'})}).then(x=>x.json());
+    if(!guardado.ok) throw new Error(guardado.error||'No se pudo guardar el atestado');
+    const numAt=guardado.numero_expediente;
     $('at_box').innerHTML=`
       <div class="boletin">
         <div class="bh">
@@ -1493,6 +1498,18 @@ async function genAtestado(){
               <td style="padding:3px 6px;border:1px solid #eee;font-size:9px">${m.fecha_hora||'—'}</td>
             </tr>`).join('')}</tbody>
           </table>`:'<div style="font-size:11px;color:#888;padding:8px">Sin denuncias previas registradas</div>'}
+        ${atestados.length?`<div class="bsec">ATESTADOS ANTERIORES (${atestados.length})</div>
+          <table style="width:100%;border-collapse:collapse;font-size:10px;margin-top:4px"><thead><tr style="background:#f0f0f0">
+            <th style="padding:4px 6px;text-align:left;border:1px solid #ccc">Expediente</th>
+            <th style="padding:4px 6px;text-align:left;border:1px solid #ccc">Fecha</th>
+            <th style="padding:4px 6px;text-align:left;border:1px solid #ccc">Tipo</th>
+            <th style="padding:4px 6px;text-align:left;border:1px solid #ccc">Estado</th></tr></thead><tbody>
+            ${atestados.map(a=>`<tr><td style="padding:3px 6px;border:1px solid #eee">${a.numero_expediente}</td>
+              <td style="padding:3px 6px;border:1px solid #eee">${a.fecha_hora||'—'}</td>
+              <td style="padding:3px 6px;border:1px solid #eee">${a.tipo_hecho||'—'}</td>
+              <td style="padding:3px 6px;border:1px solid #eee">${a.estado||'—'}</td></tr>`).join('')}</tbody></table>`:''}
+        <div class="bsec">REGISTRO PERMANENTE</div>
+        <div class="bf"><div class="bfk">Expediente guardado en base de datos</div><div class="bfv">${numAt} · ID ${guardado.id}</div></div>
         <div class="b-footer">⚠️ ATESTADO FICTICIO — USO EDUCATIVO — SIN VALIDEZ LEGAL | ${numAt}</div>
       </div>`;
     $('btnPrintAt').style.display='inline-block';
