@@ -1,0 +1,17 @@
+/* Shared design system */
+:root{--ui-bg:#0b1220;--ui-panel:#111c2e;--ui-line:#26364d;--ui-text:#e8eef7;--ui-muted:#9aabc1;--ui-accent:#36a3ff}
+html,body{background:var(--ui-bg)!important;color:var(--ui-text)!important;font-family:Inter,"Segoe UI",Arial,sans-serif!important}
+a{color:#74bdff}.unified-bar{position:sticky;top:0;z-index:9999;display:flex;align-items:center;gap:12px;padding:10px 20px;background:#08101ded;border-bottom:1px solid #26364d;backdrop-filter:blur(12px);box-shadow:0 6px 24px #0003}
+.unified-brand{font-weight:850;letter-spacing:.08em;color:#eaf4ff;white-space:nowrap;margin-right:8px}.unified-nav{display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap}
+.unified-nav a,.unified-profile{padding:8px 11px;border:1px solid transparent;border-radius:9px;text-decoration:none;color:#b8c8dc;font-size:13px;font-weight:650}.unified-nav a:hover,.unified-profile:hover{background:#172a42;border-color:#2b4666;color:#fff}
+.unified-user{display:flex;align-items:center;gap:8px;color:#c7d6e8;font-size:12px;white-space:nowrap}.unified-dot{width:7px;height:7px;border-radius:50%;background:#32c98a;display:inline-block}
+input,select,textarea{border-radius:9px!important}@media(max-width:850px){.unified-bar{align-items:flex-start;flex-wrap:wrap;padding:9px 12px}.unified-nav{order:3;flex-basis:100%}.unified-nav a{font-size:12px;padding:7px 8px}.unified-user{margin-left:auto}}
+
+/* Common surface treatment for every section */
+.panel,.card,.stat,.widget,.module-card,.section-card,.content-card,.form-section,.tablewrap,.table-container,.modal,.box{
+ background:#111c2e!important;color:#e8eef7!important;border-color:#26364d!important;border-radius:14px!important;
+}
+label,.field label,.muted,.sub,.hint{color:#a9bad0}
+button,.btn{border-radius:9px!important}
+table thead th{background:#15243a!important;color:#c9d8e9!important}
+table tbody tr:hover{background:#172a42!important}

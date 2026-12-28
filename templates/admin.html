@@ -112,8 +112,12 @@ tr:hover td{background:rgba(255,255,255,.02)}
 .log-table td{font-size:10px}
 .loading{color:var(--text3);text-align:center;padding:20px;font-size:12px}
 </style>
-</head>
+<link rel="stylesheet" href="{{ url_for('static', filename='portal.css') }}"></head>
 <body>
+{% if session.get("admin") %}
+<div class="unified-bar"><div class="unified-brand">BORO · POLICÍA</div><nav class="unified-nav">
+<a href="{{ url_for('index') }}">Inicio</a><a href="{{ url_for('buscador') }}">Buscador</a><a href="{{ url_for('policia') }}">Operaciones</a><a href="{{ url_for('admin') }}">Administración</a><a href="{{ url_for('hospital') }}">Hospital</a><a href="{{ url_for('perfil_agente') }}">Mi perfil</a>
+</nav><div class="unified-user"><span class="unified-dot"></span>{{ session.get('agente_placa') or 'PLACA PENDIENTE' }} · {{ session.get('agente_nombre') or session.get('admin') }} <a class="unified-profile" href="{{ url_for('logout') }}">Salir</a></div></div>{% endif %}
 
 <div class="topbar">
   <div class="logo">⬛ <span>ADMIN</span> DGT/INTERIOR</div>

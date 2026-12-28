@@ -429,6 +429,76 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_mat_estado ON matriculas(estado);
     CREATE INDEX IF NOT EXISTS idx_cit_prov   ON ciudadanos(provincia_residencia);
     CREATE INDEX IF NOT EXISTS idx_alert_dni  ON alertas_policiales(dni);
+
+    -- Módulos operativos adicionales (datos de demostración / ubicación declarada)
+    CREATE TABLE IF NOT EXISTS llamadas_operativas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        codigo TEXT NOT NULL UNIQUE,
+        fecha_hora TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        prioridad TEXT DEFAULT 'Media',
+        estado TEXT DEFAULT 'Abierta',
+        direccion TEXT NOT NULL,
+        municipio TEXT DEFAULT '',
+        descripcion TEXT DEFAULT '',
+        unidad TEXT DEFAULT '',
+        agente TEXT DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS posiciones_vehiculo (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        matricula TEXT NOT NULL,
+        llamada_id INTEGER,
+        lat REAL NOT NULL,
+        lon REAL NOT NULL,
+        fuente TEXT DEFAULT 'Manual / simulación',
+        consentimiento TEXT DEFAULT 'Declarado para demo',
+        precision_m REAL,
+        observaciones TEXT DEFAULT '',
+        fecha_hora TEXT DEFAULT (datetime('now')),
+        FOREIGN KEY(matricula) REFERENCES matriculas(matricula),
+        FOREIGN KEY(llamada_id) REFERENCES llamadas_operativas(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_pos_mat_fecha ON posiciones_vehiculo(matricula, fecha_hora);
+    CREATE TABLE IF NOT EXISTS actuaciones_aparcamiento (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        expediente TEXT NOT NULL UNIQUE,
+        matricula TEXT NOT NULL,
+        dni TEXT,
+        tipo TEXT NOT NULL,
+        motivo TEXT NOT NULL,
+        lugar TEXT NOT NULL,
+        fecha_hora TEXT DEFAULT (datetime('now')),
+        estado TEXT DEFAULT 'Pendiente',
+        grua_empresa TEXT DEFAULT '',
+        deposito TEXT DEFAULT '',
+        importe REAL DEFAULT 0,
+        agente TEXT DEFAULT '',
+        observaciones TEXT DEFAULT '',
+        FOREIGN KEY(matricula) REFERENCES matriculas(matricula)
+    );
+    CREATE TABLE IF NOT EXISTS denuncias_agresion (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        expediente TEXT NOT NULL UNIQUE,
+        fecha_hora TEXT DEFAULT (datetime('now')),
+        lugar TEXT NOT NULL,
+        denunciante TEXT DEFAULT '',
+        dni_denunciante TEXT DEFAULT '',
+        denunciado TEXT DEFAULT '',
+        dni_denunciado TEXT DEFAULT '',
+        tipo_agresion TEXT NOT NULL,
+        lesiones TEXT DEFAULT '',
+        asistencia_medica TEXT DEFAULT 'No consta',
+        testigos TEXT DEFAULT '',
+        descripcion TEXT NOT NULL,
+        pruebas TEXT DEFAULT '',
+        agente TEXT DEFAULT '',
+        estado TEXT DEFAULT 'Registrada',
+        llamada_id INTEGER,
+        created_at TEXT DEFAULT (datetime('now')),
+        FOREIGN KEY(llamada_id) REFERENCES llamadas_operativas(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_agresion_fecha ON denuncias_agresion(fecha_hora);
     """)
 
     # Admin por defecto
@@ -584,6 +654,18 @@ def generar_datos(db):
         (dni,tipo_alerta,motivo,emisor,fecha_emision,fecha_caducidad,juzgado,
          num_expediente,peligrosidad,observaciones,activa,notas_admin)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", alertas)
+    db.commit()
+
+
+    # Migraciones compatibles: perfil individual de agente y colaboración.
+    cols_users = [r[1] for r in db.execute("PRAGMA table_info(admin_users)").fetchall()]
+    if "nombre_completo" not in cols_users: db.execute("ALTER TABLE admin_users ADD COLUMN nombre_completo TEXT DEFAULT ''")
+    if "numero_placa" not in cols_users: db.execute("ALTER TABLE admin_users ADD COLUMN numero_placa TEXT DEFAULT ''")
+    for tabla in ("llamadas_operativas","atestados","multas_registro","actuaciones_aparcamiento","denuncias_agresion"):
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({tabla})").fetchall()]
+        if "colaborador" not in cols: db.execute(f"ALTER TABLE {tabla} ADD COLUMN colaborador TEXT DEFAULT ''")
+        if "agente_usuario" not in cols: db.execute(f"ALTER TABLE {tabla} ADD COLUMN agente_usuario TEXT DEFAULT ''")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_numero_placa ON admin_users(numero_placa) WHERE numero_placa IS NOT NULL AND numero_placa != ''")
     db.commit()
 
 # ──────────────────────────────────────────────
@@ -790,10 +872,30 @@ def login():
         if row:
             session["admin"] = user
             session["rol"]   = row["rol"]
+            session["agente_nombre"] = row["nombre_completo"] or user
+            session["agente_placa"] = row["numero_placa"] or ""
+            session["agente_id"] = row["id"]
             audit("LOGIN", "admin_users", user, "Inicio de sesión")
             return redirect(url_for("admin"))
         error = "Usuario o contraseña incorrectos"
     return render_template("login.html", error=error)
+
+
+@app.route("/perfil", methods=["GET", "POST"])
+def perfil_agente():
+    if not session.get("admin"): return redirect(url_for("login"))
+    if request.method == "POST":
+        nombre=(request.form.get("nombre_completo") or "").strip()
+        placa=(request.form.get("numero_placa") or "").strip().upper()
+        if not nombre or not placa:
+            return render_template("perfil.html", error="Nombre y número de placa son obligatorios.", nombre=nombre, placa=placa)
+        existe=query("SELECT id FROM admin_users WHERE numero_placa=? AND id<>?",(placa,session.get("agente_id")),one=True)
+        if existe: return render_template("perfil.html", error="Ese número de placa ya está asignado.", nombre=nombre, placa=placa)
+        execute("UPDATE admin_users SET nombre_completo=?, numero_placa=? WHERE id=?",(nombre,placa,session.get("agente_id")))
+        session["agente_nombre"],session["agente_placa"]=nombre,placa
+        audit("ACTUALIZAR","admin_users",str(session.get("agente_id")),"Actualización de perfil")
+        return redirect(url_for("perfil_agente"))
+    return render_template("perfil.html", nombre=session.get("agente_nombre",""), placa=session.get("agente_placa",""), usuario=session.get("admin"))
 
 @app.route("/logout")
 def logout():
@@ -969,8 +1071,8 @@ def admin_usuario_nuevo():
         return jsonify({"error":"Sin permisos"}), 403
     d = request.json or request.form
     pw = hashlib.sha256(d["password"].encode()).hexdigest()
-    execute("INSERT OR IGNORE INTO admin_users (username,password,rol) VALUES (?,?,?)",
-            (d["username"], pw, d.get("rol","admin")))
+    execute("INSERT OR IGNORE INTO admin_users (username,password,rol,nombre_completo,numero_placa) VALUES (?,?,?,?,?)",
+            (d["username"], pw, d.get("rol","admin"), d.get("nombre_completo",""), d.get("numero_placa","").strip().upper()))
     audit("CREAR", "admin_users", d["username"], "Nuevo usuario admin")
     return jsonify({"ok": True})
 
@@ -1372,40 +1474,62 @@ def ensure_multas_table():
 # ──────────────────────────────────────────────
 @app.route("/api/policia/atestado/nuevo", methods=["POST"])
 def api_atestado_nuevo():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
     d = request.get_json(silent=True) or {}
+    colaborador = _validar_placa_colaborador(d.get("colaborador"))
+    if colaborador is None: return jsonify({"ok":False,"error":"La placa colaboradora no corresponde a un agente registrado."}), 400
     q = str(d.get("q", "")).strip().upper().replace(" ", "")
-    if not q:
-        return jsonify({"ok":False,"error":"Indica DNI o matrícula"}), 400
     dni = str(d.get("dni", "")).strip().upper()
-    matricula = str(d.get("matricula", "")).strip().upper().replace(" ", "")
-    if len(q)==7 and q[:4].isdigit():
-        matricula = q[:4] + " " + q[4:]
-        try: ficha = _ficha_matricula_universal(matricula)
-        except ValueError as e: return jsonify({"ok":False,"error":str(e)}), 400
-        dni = ficha.get("dni") or dni
-    elif len(q)==9 and q[:8].isdigit():
-        dni = q
+    mat_raw = str(d.get("matricula", "")).strip().upper().replace(" ", "")
+    matricula = (mat_raw[:4] + " " + mat_raw[4:]) if len(mat_raw)==7 and mat_raw[:4].isdigit() else ""
+    if q and not dni and not matricula:
+        if len(q)==7 and q[:4].isdigit():
+            matricula = q[:4] + " " + q[4:]
+        elif len(q)==9 and q[:8].isdigit():
+            dni = q
+        else:
+            return jsonify({"ok":False,"error":"Formato no válido"}), 400
+    if not dni and not matricula:
+        return jsonify({"ok":False,"error":"Indica un DNI o una matrícula"}), 400
+    if matricula:
+        try:
+            ficha = _ficha_matricula_universal(matricula)
+        except ValueError as e:
+            return jsonify({"ok":False,"error":str(e)}), 400
+        titular_dni = ficha.get("dni")
+        if dni and dni != titular_dni:
+            return jsonify({"ok":False,"error":f"El DNI indicado no coincide con el titular de {matricula} ({titular_dni})."}), 400
+        dni = titular_dni
+    elif dni:
         cit = query("SELECT dni,nombre,apellido1,apellido2 FROM ciudadanos WHERE dni=?", (dni,), one=True)
-        if not cit: return jsonify({"ok":False,"error":"DNI no registrado en la base de datos"}), 404
-    else:
-        return jsonify({"ok":False,"error":"Formato no válido"}), 400
+        if not cit:
+            return jsonify({"ok":False,"error":"DNI no registrado en la base de datos"}), 404
     cit = query("SELECT nombre,apellido1,apellido2 FROM ciudadanos WHERE dni=?", (dni,), one=True) if dni else None
     nombre = (f"{cit['nombre']} {cit['apellido1']} {cit['apellido2'] or ''}".strip() if cit else "No identificado")
     db = get_db()
     numero = f"ATE-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000,9999)}"
     while db.execute("SELECT 1 FROM atestados WHERE numero_expediente=?", (numero,)).fetchone():
         numero = f"ATE-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000,9999)}"
+    if matricula:
+        try:
+            ficha_mat = _ficha_matricula_universal(matricula)
+        except ValueError as e:
+            return jsonify({"ok":False,"error":str(e)}), 400
+        titular_dni = ficha_mat.get("dni")
+        if dni and titular_dni and dni != titular_dni:
+            return jsonify({"ok":False,"error":f"El DNI indicado no coincide con el titular de {matricula} ({titular_dni})."}), 400
+        dni = titular_dni or dni
     multas = [dict(x) for x in query("SELECT id,expediente,codigo_infraccion,descripcion,importe,estado FROM multas_registro WHERE (dni=? OR matricula=?) ORDER BY id DESC", (dni,matricula.replace(' ','') if matricula else ''))]
     # La columna matrícula almacena el formato con espacio.
     if matricula:
         multas = [dict(x) for x in query("SELECT id,expediente,codigo_infraccion,descripcion,importe,estado FROM multas_registro WHERE matricula=? ORDER BY id DESC", (matricula,))]
     cur = db.execute("""INSERT INTO atestados
         (numero_expediente,dni,matricula,nombre_implicado,fecha_hora,lugar,tipo_hecho,descripcion,
-         agente_num,agente_nombre,multas_relacionadas,estado)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+         agente_num,agente_nombre,multas_relacionadas,estado,colaborador,agente_usuario)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (numero,dni,matricula,nombre,d.get("fecha_hora",datetime.now().strftime('%Y-%m-%d %H:%M')),
          d.get("lugar",""),d.get("tipo_hecho","Actuación policial"),d.get("descripcion",""),
-         d.get("agente_num",""),d.get("agente_nombre",""),json.dumps([x['id'] for x in multas]),"Abierto"))
+         session.get("agente_placa",""),session.get("agente_nombre",""),json.dumps([x['id'] for x in multas]),"Abierto",colaborador,session.get("admin","")))
     db.commit()
     audit("CREAR","atestados",numero,f"Atestado asociado a {matricula or dni}")
     return jsonify({"ok":True,"id":cur.lastrowid,"numero_expediente":numero,"dni":dni,
@@ -1487,6 +1611,7 @@ def api_policia_verificar():
 # ──────────────────────────────────────────────
 @app.route("/api/policia/multa/nueva", methods=["POST"])
 def api_nueva_multa():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
     """Acepta JSON con una multa o lista de multas.
        No requiere login: el agente_num actúa como identificador."""
     try:
@@ -1501,6 +1626,8 @@ def api_nueva_multa():
 
     for idx, d in enumerate(multas_input):
         try:
+            colaborador = _validar_placa_colaborador(d.get("colaborador"))
+            if colaborador is None: raise ValueError("La placa colaboradora no corresponde a un agente registrado.")
             mat_raw = str(d.get("matricula","")).upper().strip()
             # normalizar matrícula
             if len(mat_raw)==7 and mat_raw[:4].isdigit():
@@ -1547,14 +1674,18 @@ def api_nueva_multa():
                 mat_row = query("SELECT id,dni,importe_multas,num_infracciones FROM matriculas WHERE matricula=?",
                                 (mat_str,), one=True)
                 if mat_row:
+                    # La matrícula y el DNI deben identificar al mismo titular.
+                    titular_bd = str(mat_row["dni"] or "").upper()
+                    if dni_str and titular_bd and dni_str != titular_bd:
+                        errores.append({"idx":idx,"error":f"El DNI {dni_str} no coincide con el titular de {mat_str} ({titular_bd})."})
+                        continue
+                    dni_str = titular_bd or dni_str
                     execute("""UPDATE matriculas
                                SET importe_multas=?, num_infracciones=?, updated_at=datetime('now')
                                WHERE matricula=?""",
                             ((mat_row["importe_multas"] or 0)+importe_final,
                              (mat_row["num_infracciones"] or 0)+1,
                              mat_str))
-                    if not dni_str:
-                        dni_str = mat_row["dni"]
 
             # Retirar puntos si el ciudadano está en BD
             if dni_str and puntos_retirar > 0:
@@ -1586,15 +1717,15 @@ def api_nueva_multa():
                      droga_tipo, droga_resultado,
                      num_pasajeros, condiciones_via, condiciones_clima,
                      testigos, observaciones, pruebas,
-                     estado, fecha_notificacion, creado_por)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     estado, fecha_notificacion, creado_por, colaborador, agente_usuario)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 exp, mat_str, dni_str, nombre_den,
                 codigo, inf["descripcion"], inf["articulo"], inf["categoria"],
                 importe_final, importe_reducido, puntos_retirar,
                 str(d.get("lugar","")), str(d.get("via","")), str(d.get("municipio","")),
                 str(d.get("agente_tipo","Policía Local")),
-                str(d.get("agente_num","")), str(d.get("agente_nombre","")),
+                str(session.get("agente_placa") or session.get("agente_nombre","")), str(session.get("agente_nombre","")),
                 str(d.get("fecha_hora", datetime.now().strftime("%Y-%m-%d %H:%M"))),
                 d.get("velocidad_detectada") or None,
                 str(d.get("velocidad_limite","")) or None,
@@ -1610,7 +1741,8 @@ def api_nueva_multa():
                 str(d.get("pruebas","")) or None,
                 "Pendiente pago",
                 datetime.now().strftime("%Y-%m-%d"),
-                str(d.get("agente_num","sistema")),
+                str(session.get("agente_placa") or session.get("admin","sistema")),
+                str(colaborador), str(session.get("admin",""))
             ))
             db.commit()
             lid = cur.lastrowid
@@ -1723,8 +1855,211 @@ def api_infracciones():
     return jsonify(list(MULTAS_DICT.values()))
 
 # ── PÁGINA policial ──
+
+# ── Herramientas policiales adicionales (entorno educativo con datos ficticios) ──
+PLANTILLAS_POLICIA = [
+    {"id":"identificacion","nombre":"Identificación de persona","tipo":"Identificación",
+     "texto":"En fecha y hora indicadas, los agentes actuantes proceden a la identificación de la persona reseñada en el marco de una actuación preventiva. Se informa del motivo de la intervención y se realizan las comprobaciones pertinentes, dejando constancia de las circunstancias observadas."},
+    {"id":"trafico","nombre":"Control de tráfico","tipo":"Control de tráfico",
+     "texto":"Durante el dispositivo de control de tráfico se identifica al conductor y se comprueba la documentación del vehículo. Se hacen constar las circunstancias de la vía, señalización, condiciones ambientales y resultado de las verificaciones efectuadas."},
+    {"id":"accidente","nombre":"Accidente de circulación","tipo":"Accidente",
+     "texto":"A la llegada de la dotación se asegura la zona y se comprueba el estado de las personas implicadas. Se documentan vehículos, daños visibles, posición final, señalización, condiciones de la vía y manifestaciones de testigos, sin atribuir responsabilidades no acreditadas."},
+    {"id":"asistencia","nombre":"Asistencia ciudadana","tipo":"Asistencia",
+     "texto":"La dotación acude al lugar indicado para prestar asistencia. Se describen objetivamente las circunstancias encontradas, las actuaciones realizadas, los recursos movilizados y el resultado de la intervención."},
+    {"id":"denuncia","nombre":"Denuncia / comparecencia","tipo":"Denuncia",
+     "texto":"Comparece la persona interesada y manifiesta los hechos que se recogen de forma ordenada y literal en lo sustancial. Se identifican, en su caso, documentos, objetos, daños y posibles testigos aportados."},
+    {"id":"incidencia","nombre":"Incidencia general","tipo":"Incidencia",
+     "texto":"Se recibe aviso por [medio de aviso] relativo a [motivo]. La patrulla se persona en [lugar], comprueba [hechos observados] y realiza [actuaciones]. Resultado y observaciones: [resultado]."}
+]
+
+@app.route("/api/policia/plantillas")
+def api_policia_plantillas():
+    return jsonify({"plantillas":PLANTILLAS_POLICIA})
+
+@app.route("/api/policia/alerta/nueva", methods=["POST"])
+def api_policia_alerta_nueva():
+    d=request.get_json(silent=True) or {}
+    dni=str(d.get("dni","")).strip().upper()
+    if not re.fullmatch(r"\d{8}[A-Z]",dni):
+        return jsonify({"ok":False,"error":"DNI no válido"}),400
+    persona=query("SELECT dni FROM ciudadanos WHERE dni=?",(dni,),one=True)
+    if not persona:
+        return jsonify({"ok":False,"error":"El DNI no existe en la base de datos. Verifica primero la identidad."}),404
+    cur=get_db().execute("""INSERT INTO alertas_policiales
+        (dni,tipo_alerta,motivo,emisor,fecha_emision,fecha_caducidad,juzgado,num_expediente,peligrosidad,observaciones,activa)
+        VALUES (?,?,?,?,?,?,?,?,?,?,1)""",
+        (dni,d.get("tipo_alerta","Información"),d.get("motivo",""),d.get("emisor",""),
+         d.get("fecha_emision",date.today().isoformat()),d.get("fecha_caducidad") or None,
+         d.get("juzgado",""),d.get("num_expediente",""),d.get("peligrosidad","Media"),d.get("observaciones","")))
+    get_db().commit()
+    audit("CREAR","alertas_policiales",str(cur.lastrowid),f"Alerta vinculada a {dni}")
+    return jsonify({"ok":True,"id":cur.lastrowid})
+
+@app.route("/api/policia/alertas")
+def api_policia_alertas_lista():
+    dni=request.args.get("dni","").strip().upper()
+    sql="SELECT a.*,c.nombre,c.apellido1,c.apellido2 FROM alertas_policiales a LEFT JOIN ciudadanos c ON c.dni=a.dni"
+    params=[]
+    if dni:
+        sql+=" WHERE a.dni=?"; params.append(dni)
+    sql+=" ORDER BY a.id DESC LIMIT 300"
+    return jsonify({"rows":[dict(x) for x in query(sql,params)]})
+
+@app.route("/api/policia/alerta/<int:aid>/estado",methods=["POST"])
+def api_policia_alerta_estado(aid):
+    d=request.get_json(silent=True) or {}
+    activa=1 if d.get("activa") else 0
+    execute("UPDATE alertas_policiales SET activa=? WHERE id=?",(activa,aid))
+    return jsonify({"ok":True,"activa":activa})
+
+@app.route("/api/policia/resumen")
+def api_policia_resumen():
+    def n(sql): 
+        r=query(sql,one=True); return r["n"] if r else 0
+    return jsonify({"ok":True,"atestados":n("SELECT COUNT(*) n FROM atestados"),
+        "multas_pendientes":n("SELECT COUNT(*) n FROM multas_registro WHERE estado='Pendiente pago'"),
+        "alertas_activas":n("SELECT COUNT(*) n FROM alertas_policiales WHERE activa=1"),
+        "multas_hoy":n("SELECT COUNT(*) n FROM multas_registro WHERE date(fecha_hora)=date('now','localtime')")})
+
+# ── APIs OPERATIVAS: llamadas, posiciones declaradas, estacionamiento y agresiones ──
+def _validar_placa_colaborador(value):
+    placa = str(value or "").strip().upper()
+    if not placa:
+        return ""
+    agente = query("SELECT id FROM admin_users WHERE numero_placa=?", (placa,), one=True)
+    return placa if agente else None
+
+def _normalizar_matricula_operativa(value):
+    raw = re.sub(r"\s+", "", str(value or "").upper())
+    if len(raw) == 7 and raw[:4].isdigit():
+        return raw[:4] + " " + raw[4:]
+    return str(value or "").strip().upper()
+
+@app.route("/api/policia/llamadas", methods=["GET", "POST"])
+def api_llamadas_operativas():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
+    if request.method == "GET":
+        rows = [dict(r) for r in query("SELECT * FROM llamadas_operativas ORDER BY id DESC LIMIT 300")]
+        return jsonify({"rows": rows, "total": len(rows)})
+    d = request.get_json(silent=True) or {}
+    colaborador = _validar_placa_colaborador(d.get("colaborador"))
+    if colaborador is None: return jsonify({"error":"La placa colaboradora no corresponde a un agente registrado."}), 400
+    if not d.get("tipo") or not d.get("direccion"):
+        return jsonify({"error": "Indica tipo de llamada y dirección."}), 400
+    codigo = "LL-" + datetime.now().strftime("%y%m%d%H%M%S") + "-" + str(random.randint(10,99))
+    lid = execute("""INSERT INTO llamadas_operativas
+        (codigo,fecha_hora,tipo,prioridad,estado,direccion,municipio,descripcion,unidad,agente,colaborador,agente_usuario)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (codigo,d.get("fecha_hora") or datetime.now().strftime("%Y-%m-%d %H:%M"),d["tipo"],
+         d.get("prioridad","Media"),d.get("estado","Abierta"),d["direccion"],d.get("municipio",""),
+         d.get("descripcion",""),d.get("unidad",""),session.get("agente_placa") or session.get("agente_nombre",""),colaborador,session.get("admin","")))
+    if lid < 0: return jsonify({"error":"No se pudo guardar la llamada."}), 500
+    audit("CREAR","llamadas_operativas",str(lid),codigo)
+    return jsonify({"ok":True,"id":lid,"codigo":codigo})
+
+@app.route("/api/policia/posiciones", methods=["GET", "POST"])
+def api_posiciones_vehiculo():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
+    if request.method == "GET":
+        rows = [dict(r) for r in query("""SELECT p.*, l.codigo AS llamada_codigo, l.tipo AS llamada_tipo,
+            l.direccion AS llamada_direccion FROM posiciones_vehiculo p
+            LEFT JOIN llamadas_operativas l ON l.id=p.llamada_id
+            ORDER BY p.fecha_hora DESC LIMIT 500""")]
+        return jsonify({"rows":rows,"total":len(rows)})
+    d = request.get_json(silent=True) or {}
+    colaborador = _validar_placa_colaborador(d.get("colaborador"))
+    if colaborador is None: return jsonify({"error":"La placa colaboradora no corresponde a un agente registrado."}), 400
+    matricula = _normalizar_matricula_operativa(d.get("matricula"))
+    try: lat, lon = float(d.get("lat")), float(d.get("lon"))
+    except (TypeError, ValueError): return jsonify({"error":"Coordenadas no válidas."}), 400
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return jsonify({"error":"Coordenadas fuera de rango."}), 400
+    if not matricula or not query("SELECT matricula FROM matriculas WHERE matricula=?",(matricula,),one=True):
+        return jsonify({"error":"La matrícula no existe en el registro."}), 404
+    llamada_id = d.get("llamada_id") or None
+    if llamada_id and not query("SELECT id FROM llamadas_operativas WHERE id=?",(llamada_id,),one=True):
+        return jsonify({"error":"La llamada seleccionada no existe."}), 400
+    fuente = d.get("fuente","Manual / simulación")
+    # No se habilita seguimiento encubierto: solo ubicaciones introducidas explícitamente.
+    if fuente not in ("Manual / simulación", "GPS con autorización"):
+        return jsonify({"error":"Fuente de ubicación no admitida."}), 400
+    pid = execute("""INSERT INTO posiciones_vehiculo
+        (matricula,llamada_id,lat,lon,fuente,consentimiento,precision_m,observaciones)
+        VALUES (?,?,?,?,?,?,?,?)""",
+        (matricula,llamada_id,lat,lon,fuente,d.get("consentimiento","Autorización registrada para la demo"),
+         d.get("precision_m"),d.get("observaciones","")))
+    if pid < 0: return jsonify({"error":"No se pudo guardar la posición."}), 500
+    audit("CREAR","posiciones_vehiculo",str(pid),f"{matricula} · {fuente}")
+    return jsonify({"ok":True,"id":pid})
+
+@app.route("/api/policia/aparcamiento", methods=["GET", "POST"])
+def api_aparcamiento():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
+    if request.method == "GET":
+        rows=[dict(r) for r in query("SELECT * FROM actuaciones_aparcamiento ORDER BY id DESC LIMIT 300")]
+        return jsonify({"rows":rows,"total":len(rows)})
+    d=request.get_json(silent=True) or {}
+    colaborador=_validar_placa_colaborador(d.get("colaborador"))
+    if colaborador is None: return jsonify({"error":"La placa colaboradora no corresponde a un agente registrado."}),400
+    mat=_normalizar_matricula_operativa(d.get("matricula"))
+    car=query("SELECT matricula,dni FROM matriculas WHERE matricula=?",(mat,),one=True)
+    if not car: return jsonify({"error":"Matrícula no encontrada."}),404
+    dni=str(d.get("dni") or car["dni"]).strip().upper()
+    if dni != car["dni"]: return jsonify({"error":"El DNI no coincide con el titular registrado."}),400
+    tipo=d.get("tipo","Denuncia de estacionamiento")
+    if tipo not in ("Denuncia de estacionamiento","Inmovilización con cepo","Retirada por grúa","Aviso / incidencia"):
+        return jsonify({"error":"Tipo de actuación no válido."}),400
+    if not d.get("motivo") or not d.get("lugar"): return jsonify({"error":"Indica motivo y lugar."}),400
+    expediente="AP-"+datetime.now().strftime("%y%m%d%H%M%S")+"-"+str(random.randint(10,99))
+    aid=execute("""INSERT INTO actuaciones_aparcamiento
+        (expediente,matricula,dni,tipo,motivo,lugar,estado,grua_empresa,deposito,importe,agente,observaciones,colaborador,agente_usuario)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (expediente,mat,dni,tipo,d["motivo"],d["lugar"],d.get("estado","Pendiente"),d.get("grua_empresa",""),
+         d.get("deposito",""),float(d.get("importe") or 0),session.get("agente_placa") or session.get("agente_nombre",""),d.get("observaciones",""),colaborador,session.get("admin","")))
+    if aid<0: return jsonify({"error":"No se pudo guardar la actuación."}),500
+    audit("CREAR","actuaciones_aparcamiento",str(aid),f"{tipo} · {mat}")
+    return jsonify({"ok":True,"id":aid,"expediente":expediente,"dni":dni})
+
+@app.route("/api/policia/aparcamiento/<int:aid>/estado", methods=["POST"])
+def api_aparcamiento_estado(aid):
+    d=request.get_json(silent=True) or {}; estado=d.get("estado","")
+    if estado not in ("Pendiente","En curso","Resuelta","Anulada","Entregado en depósito"):
+        return jsonify({"error":"Estado no válido."}),400
+    execute("UPDATE actuaciones_aparcamiento SET estado=? WHERE id=?",(estado,aid))
+    audit("ACTUALIZAR","actuaciones_aparcamiento",str(aid),estado)
+    return jsonify({"ok":True})
+
+@app.route("/api/policia/agresiones", methods=["GET", "POST"])
+def api_denuncias_agresion():
+    if not session.get("admin") or not session.get("agente_placa"): return jsonify({"error":"Inicia sesión y completa tu perfil de agente."}), 401
+    if request.method == "GET":
+        rows=[dict(r) for r in query("SELECT * FROM denuncias_agresion ORDER BY id DESC LIMIT 300")]
+        return jsonify({"rows":rows,"total":len(rows)})
+    d=request.get_json(silent=True) or {}
+    colaborador=_validar_placa_colaborador(d.get("colaborador"))
+    if colaborador is None: return jsonify({"error":"La placa colaboradora no corresponde a un agente registrado."}),400
+    if not d.get("lugar") or not d.get("tipo_agresion") or not d.get("descripcion"):
+        return jsonify({"error":"Lugar, tipo de agresión y descripción son obligatorios."}),400
+    llamada_id=d.get("llamada_id") or None
+    if llamada_id and not query("SELECT id FROM llamadas_operativas WHERE id=?",(llamada_id,),one=True):
+        return jsonify({"error":"La llamada asociada no existe."}),400
+    expediente="AG-"+datetime.now().strftime("%y%m%d%H%M%S")+"-"+str(random.randint(10,99))
+    aid=execute("""INSERT INTO denuncias_agresion
+        (expediente,fecha_hora,lugar,denunciante,dni_denunciante,denunciado,dni_denunciado,tipo_agresion,
+         lesiones,asistencia_medica,testigos,descripcion,pruebas,agente,estado,llamada_id,colaborador,agente_usuario)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (expediente,d.get("fecha_hora") or datetime.now().strftime("%Y-%m-%d %H:%M"),d["lugar"],
+         d.get("denunciante",""),d.get("dni_denunciante",""),d.get("denunciado",""),
+         d.get("dni_denunciado",""),d["tipo_agresion"],d.get("lesiones",""),d.get("asistencia_medica","No consta"),
+         d.get("testigos",""),d["descripcion"],d.get("pruebas",""),session.get("agente_placa") or session.get("agente_nombre",""),d.get("estado","Registrada"),llamada_id,colaborador,session.get("admin","")))
+    if aid<0: return jsonify({"error":"No se pudo guardar la denuncia."}),500
+    audit("CREAR","denuncias_agresion",str(aid),expediente)
+    return jsonify({"ok":True,"id":aid,"expediente":expediente})
+
 @app.route("/policia")
 def policia():
+    if not session.get("admin"): return redirect(url_for("login"))
+    if not session.get("agente_placa"): return redirect(url_for("perfil_agente"))
     cats = sorted(set(c for _,_,_,_,_,_,c in TIPOS_MULTA))
     return render_template("policia.html",
         admin=session.get("admin"),
@@ -1828,13 +2163,68 @@ def db_status_page():
 #  BEFORE REQUEST — garantiza tablas siempre
 # ──────────────────────────────────────────────
 _multas_table_checked = False
+_operational_tables_checked = False
+
+def ensure_operational_tables():
+    """Migración idempotente para despliegues Gunicorn que no ejecutan init_db()."""
+    db = sqlite3.connect(DB_PATH)
+    try:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS llamadas_operativas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, codigo TEXT NOT NULL UNIQUE,
+            fecha_hora TEXT NOT NULL, tipo TEXT NOT NULL, prioridad TEXT DEFAULT 'Media',
+            estado TEXT DEFAULT 'Abierta', direccion TEXT NOT NULL, municipio TEXT DEFAULT '',
+            descripcion TEXT DEFAULT '', unidad TEXT DEFAULT '', agente TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now')));
+        CREATE TABLE IF NOT EXISTS posiciones_vehiculo (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, matricula TEXT NOT NULL, llamada_id INTEGER,
+            lat REAL NOT NULL, lon REAL NOT NULL, fuente TEXT DEFAULT 'Manual / simulación',
+            consentimiento TEXT DEFAULT 'Declarado para demo', precision_m REAL,
+            observaciones TEXT DEFAULT '', fecha_hora TEXT DEFAULT (datetime('now')),
+            FOREIGN KEY(matricula) REFERENCES matriculas(matricula),
+            FOREIGN KEY(llamada_id) REFERENCES llamadas_operativas(id));
+        CREATE INDEX IF NOT EXISTS idx_pos_mat_fecha ON posiciones_vehiculo(matricula,fecha_hora);
+        CREATE TABLE IF NOT EXISTS actuaciones_aparcamiento (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, expediente TEXT NOT NULL UNIQUE,
+            matricula TEXT NOT NULL, dni TEXT, tipo TEXT NOT NULL, motivo TEXT NOT NULL,
+            lugar TEXT NOT NULL, fecha_hora TEXT DEFAULT (datetime('now')), estado TEXT DEFAULT 'Pendiente',
+            grua_empresa TEXT DEFAULT '', deposito TEXT DEFAULT '', importe REAL DEFAULT 0,
+            agente TEXT DEFAULT '', observaciones TEXT DEFAULT '',
+            FOREIGN KEY(matricula) REFERENCES matriculas(matricula));
+        CREATE TABLE IF NOT EXISTS denuncias_agresion (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, expediente TEXT NOT NULL UNIQUE,
+            fecha_hora TEXT DEFAULT (datetime('now')), lugar TEXT NOT NULL,
+            denunciante TEXT DEFAULT '', dni_denunciante TEXT DEFAULT '', denunciado TEXT DEFAULT '',
+            dni_denunciado TEXT DEFAULT '', tipo_agresion TEXT NOT NULL, lesiones TEXT DEFAULT '',
+            asistencia_medica TEXT DEFAULT 'No consta', testigos TEXT DEFAULT '', descripcion TEXT NOT NULL,
+            pruebas TEXT DEFAULT '', agente TEXT DEFAULT '', estado TEXT DEFAULT 'Registrada',
+            llamada_id INTEGER, created_at TEXT DEFAULT (datetime('now')),
+            FOREIGN KEY(llamada_id) REFERENCES llamadas_operativas(id));
+        CREATE INDEX IF NOT EXISTS idx_agresion_fecha ON denuncias_agresion(fecha_hora);
+        """)
+        # Additive migrations for multi-officer profiles and co-signers.
+        for table in ("admin_users","llamadas_operativas","atestados","multas_registro","actuaciones_aparcamiento","denuncias_agresion"):
+            cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
+            if table == "admin_users":
+                if "nombre_completo" not in cols: db.execute("ALTER TABLE admin_users ADD COLUMN nombre_completo TEXT DEFAULT ''")
+                if "numero_placa" not in cols: db.execute("ALTER TABLE admin_users ADD COLUMN numero_placa TEXT DEFAULT ''")
+            else:
+                if "colaborador" not in cols: db.execute(f"ALTER TABLE {table} ADD COLUMN colaborador TEXT DEFAULT ''")
+                if "agente_usuario" not in cols: db.execute(f"ALTER TABLE {table} ADD COLUMN agente_usuario TEXT DEFAULT ''")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_numero_placa ON admin_users(numero_placa) WHERE numero_placa IS NOT NULL AND numero_placa != ''")
+        db.commit()
+    finally:
+        db.close()
 
 @app.before_request
 def before_request():
-    global _multas_table_checked
+    global _multas_table_checked, _operational_tables_checked
     if not _multas_table_checked:
         ensure_multas_table()
         _multas_table_checked = True
+    if not _operational_tables_checked:
+        ensure_operational_tables()
+        _operational_tables_checked = True
 
 if __name__ == "__main__":
     print("="*54)
